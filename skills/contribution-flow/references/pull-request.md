@@ -26,7 +26,14 @@ git push -u "$push_remote" "HEAD:refs/heads/$head_branch" &&
 
 For a same-repository PR use the branch name alone as the head. Check the resulting PR's repository pair and branches, and report its URL and number.
 
-During review, send authorized fixes as additional commits on the same branch. Do not rewrite during review without explicit authorization.
+Before pushing review fixes, read the current PR from its base repository:
+
+```sh
+gh api "repos/$base_repo/pulls/$pr" \
+  --jq '{base: [.base.repo.full_name, .base.ref], head: [.head.repo.full_name, .head.ref, .head.sha]}'
+```
+
+Match the base pair to the intended target and the head pair to the effective push URL and destination ref. Stop if the fork is missing, either pair changed or the remote head contains unreviewed work. A maintainer's checkout is not evidence of permission to push to a contributor's fork. Send authorized fixes as additional commits on that same branch. Do not rewrite during review without explicit authorization.
 
 ## Prepare the final head
 
