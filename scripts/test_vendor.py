@@ -14,14 +14,18 @@ class VendorTest(unittest.TestCase):
         self.source = Path(tmp.name) / "source"
         self.project = Path(tmp.name) / "project"
         self.project.mkdir()
-        self.skill = self.source / "skills/contribution-flow"
-        self.skill.mkdir(parents=True)
+        self.skill = self.source / "skills/contribute"
         self.tool = self.source / "scripts/vendor.py"
-        self.tool.parent.mkdir()
+        self.tool.parent.mkdir(parents=True)
         shutil.copyfile(Path(__file__).with_name("vendor.py"), self.tool)
-        self.copy = self.project / ".agents/skills/contribution-flow"
-        self.lock = self.project / ".agents/contribution-flow.lock.json"
+        self.copy = self.project / ".agents/skills/contribute"
+        self.lock = self.project / ".agents/contribute.lock.json"
         self.git("init", "-q")
+        legacy = self.source / "skills/contribution-flow"
+        legacy.mkdir(parents=True)
+        (legacy / "SKILL.md").write_bytes(b"legacy\n")
+        self.legacy = self.commit()
+        legacy.rename(self.skill)
         (self.skill / "SKILL.md").write_bytes(b"first\n")
         self.first = self.commit()
         (self.skill / "SKILL.md").write_bytes(b"second\n")
@@ -80,6 +84,40 @@ class VendorTest(unittest.TestCase):
         self.assertEqual(self.files(), upgraded)
         self.run_tool("--to", self.first)
         self.assertEqual(self.files(), original)
+
+    def test_migrate_and_roll_back_with_the_original_lock(self):
+        current = self.files()
+        self.run_tool("--to", self.legacy)
+        old_copy = self.project / ".agents/skills/contribution-flow"
+        old_lock = self.project / ".agents/contribution-flow.lock.json"
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(self.lock.exists())
+        self.assertEqual((old_copy / "SKILL.md").read_bytes(), b"legacy\n")
+        self.assertEqual(
+            json.loads(old_lock.read_bytes())["path"], "skills/contribution-flow"
+        )
+        self.run_tool("--offline")
+        original = self.files()
+
+        (old_copy / "SKILL.md").write_bytes(b"local edit\n")
+        before = self.files()
+        self.run_tool("--to", self.first, success=False)
+        self.assertEqual(self.files(), before)
+        (old_copy / "SKILL.md").write_bytes(b"legacy\n")
+
+        self.run_tool("--to", self.first)
+        self.assertEqual(self.files(), current)
+        self.assertFalse(old_copy.exists())
+        self.run_tool("--to", self.legacy)
+        self.assertEqual(self.files(), original)
+
+    def test_mixed_installations_block_writes(self):
+        leftover = self.project / ".agents/contribution-flow.lock.json"
+        leftover.write_bytes(b"unverified")
+        before = self.files()
+        self.run_tool("--offline", success=False)
+        self.run_tool("--to", self.second, success=False)
+        self.assertEqual(self.files(), before)
 
     def test_drift_blocks_all_writes(self):
         neighbor = self.copy.parent / "neighbor/SKILL.md"
