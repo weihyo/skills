@@ -1,4 +1,4 @@
-"""Check or update a project's pinned contribution-flow from this trusted clone."""
+"""Check or update a project's pinned contribute skill from this trusted clone."""
 
 import argparse
 import hashlib
@@ -9,10 +9,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "skills/contribution-flow"
-COPY = Path(".agents") / SOURCE
-LOCK = Path(".agents/contribution-flow.lock.json")
-IDENTITY = {"repository": "https://github.com/weihyo/skills", "path": SOURCE}
+REPOSITORY = "https://github.com/weihyo/skills"
+# Historical pins must be verified under their original name, including on rollback.
+SOURCES = ("skills/contribute", "skills/contribution-flow")
+
+
+def paths(source):
+    return Path(".agents") / source, Path(".agents") / f"{Path(source).name}.lock.json"
 
 
 def digest(files):
@@ -34,8 +37,13 @@ def snapshot(commit):
     check_commit(commit)
     if git("cat-file", "-t", commit) != b"commit\n":
         raise ValueError("not a commit: " + commit)
+    tree = git("ls-tree", "--name-only", commit, "--", *SOURCES)
+    sources = tree.decode().splitlines()
+    if len(sources) != 1 or sources[0] not in SOURCES:
+        raise ValueError("expected exactly one skill directory in " + commit)
+    source = sources[0]
     files = {}
-    for entry in git("ls-tree", "-rz", f"{commit}:{SOURCE}").split(b"\0"):
+    for entry in git("ls-tree", "-rz", f"{commit}:{source}").split(b"\0"):
         if not entry:
             continue
         meta, name = entry.decode("utf-8").split("\t", 1)
@@ -47,8 +55,13 @@ def snapshot(commit):
         files[name] = git("cat-file", "blob", oid)
     if not files.get("SKILL.md"):
         raise ValueError("missing SKILL.md")
-    lock = dict(IDENTITY, commit=commit, sha256=digest(files))
-    return files, (json.dumps(lock, indent=2) + "\n").encode()
+    lock = {
+        "repository": REPOSITORY,
+        "path": source,
+        "commit": commit,
+        "sha256": digest(files),
+    }
+    return source, files, (json.dumps(lock, indent=2) + "\n").encode()
 
 
 def local_files(directory):
@@ -66,40 +79,67 @@ def local_files(directory):
     return files
 
 
-def verify(project, offline):
-    raw = (project / LOCK).read_bytes()
+def verify(project, offline, *, allow_install=False):
+    targets = [path for source in SOURCES for path in paths(source)]
+    for path in (Path(".agents"), Path(".agents/skills"), *targets):
+        if (project / path).is_symlink():
+            raise ValueError(f"refusing symlink: {path}")
+    found = [
+        source
+        for source in SOURCES
+        if any((project / p).exists() for p in paths(source))
+    ]
+    if not found and allow_install:
+        if (project / ".git").exists() and subprocess.check_output(
+            ["git", "ls-files", "--", *targets], cwd=project
+        ):
+            raise ValueError("tracked copy or lock missing; not a first install")
+        return None, {}, None
+    if len(found) != 1:
+        raise ValueError("expected exactly one installed skill and lock")
+    source = found[0]
+    copy, lock_path = paths(source)
+    if not (project / lock_path).is_file() or not (project / copy).is_dir():
+        raise ValueError(f"expected both {copy} and {lock_path}")
+    raw = (project / lock_path).read_bytes()
     lock = json.loads(raw)
-    if not isinstance(lock, dict) or any(lock.get(k) != v for k, v in IDENTITY.items()):
+    if (
+        not isinstance(lock, dict)
+        or lock.get("repository") != REPOSITORY
+        or lock.get("path") != source
+    ):
         raise ValueError("unexpected lock source")
     commit = lock.get("commit")
     check_commit(commit)
     print(f"locked: {commit}")
-    files = local_files(project / COPY)
+    files = local_files(project / copy)
     if digest(files) != lock.get("sha256"):
         raise ValueError("local copy differs from lock")
     if offline:
         print("copy matches lock; upstream not checked")
     else:
-        if (files, raw) != snapshot(commit):
+        if (source, files, raw) != snapshot(commit):
             raise ValueError("copy or lock differs from upstream commit")
         print("copy and lock match upstream commit")
-    return files, raw
+    return source, files, raw
 
 
-def materialize(root, files, lock):
+def materialize(root, source, files, lock):
     root.mkdir()
-    if lock:
-        (root / LOCK).parent.mkdir()
-        (root / LOCK).write_bytes(lock)
+    if source is None:
+        return
+    copy, lock_path = paths(source)
+    (root / lock_path).parent.mkdir()
+    (root / lock_path).write_bytes(lock)
     for name, data in files.items():
-        target = root / COPY / name
+        target = root / copy / name
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(data)
 
 
 def update(project, old, new):
-    # Let Git apply one patch for both paths without touching the project index.
+    # Apply the copy and lock in one patch, even across a rename. Leave the index alone.
     with TemporaryDirectory() as tmp:
         materialize(Path(tmp) / "old", *old)
         materialize(Path(tmp) / "new", *new)
@@ -141,20 +181,9 @@ def main():
     mode.add_argument("--to", metavar="SHA", help="apply a reviewed commit")
     args = parser.parse_args()
     project = args.project.resolve(strict=True)
-    for path in (COPY.parent.parent, COPY.parent, COPY, LOCK):
-        if (project / path).is_symlink():
-            raise ValueError(f"refusing symlink: {path}")
+    old = verify(project, args.offline, allow_install=args.to is not None)
     if args.to is None:
-        verify(project, args.offline)
         return
-    if (project / LOCK).exists() or (project / COPY).exists():
-        old = verify(project, False)
-    else:
-        if (project / ".git").exists() and subprocess.check_output(
-            ["git", "ls-files", "--", COPY, LOCK], cwd=project
-        ):
-            raise ValueError("tracked copy or lock missing; not a first install")
-        old = ({}, b"")
     new = snapshot(args.to)
     if old != new:
         update(project, old, new)
